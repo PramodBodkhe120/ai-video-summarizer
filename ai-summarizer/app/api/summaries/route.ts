@@ -1,4 +1,5 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import { PDFParse } from "pdf-parse";
 import { NextResponse } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -33,11 +34,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Choose a PDF file before summarizing." }, { status: 400 });
     }
 
-    const { PDFParse } = await import("pdf-parse");
-    const parser = new PDFParse({ data: Buffer.from(await file.arrayBuffer()) });
-    const parsedPdf = await parser.getText();
-    await parser.destroy();
-    content = parsedPdf.text;
+    try {
+      const parser = new PDFParse({ data: new Uint8Array(await file.arrayBuffer()) });
+      const parsedPdf = await parser.getText();
+      await parser.destroy();
+      content = parsedPdf.text;
+    } catch {
+      return NextResponse.json({ error: "Could not read this PDF. The file may be corrupted or password-protected." }, { status: 422 });
+    }
   }
 
   if (sourceType === "youtube") {
@@ -45,25 +49,34 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Add a YouTube URL before summarizing." }, { status: 400 });
     }
 
-    const { fetchTranscript } = await import("youtube-transcript");
-    const transcript = await fetchTranscript(sourceUrl);
-    content = transcript.map((entry) => entry.text).join(" ");
+    try {
+      const { fetchTranscript } = await import("youtube-transcript");
+      const transcript = await fetchTranscript(sourceUrl);
+      content = transcript.map((entry) => entry.text).join(" ");
+    } catch {
+      return NextResponse.json({ error: "Could not fetch the transcript. The video may not have captions or the URL may be invalid." }, { status: 422 });
+    }
   }
 
   if (!content.trim()) {
     return NextResponse.json({ error: "Add some content before summarizing." }, { status: 400 });
   }
 
-  const googleAI = new GoogleGenerativeAI(process.env.GOOGLE_GEMINI_API_KEY);
-  const model = googleAI.getGenerativeModel({
-    model: "gemini-2.0-flash",
-    generationConfig: { responseMimeType: "application/json" },
-  });
-  const response = await model.generateContent([
-    "You summarize content for busy readers. Return JSON with this exact shape: {\"title\": string, \"summary\": string, \"keyPoints\": string[]}. Keep the summary to 2-4 sentences and provide 3-6 concise key points.",
-    content.slice(0, 50000),
-  ]);
-  const responseText = response.response.text();
+  let responseText: string;
+  try {
+    const googleAI = new GoogleGenerativeAI(process.env.GOOGLE_GEMINI_API_KEY);
+    const model = googleAI.getGenerativeModel({
+      model: "gemini-2.0-flash",
+      generationConfig: { responseMimeType: "application/json" },
+    });
+    const response = await model.generateContent([
+      "You summarize content for busy readers. Return JSON with this exact shape: {\"title\": string, \"summary\": string, \"keyPoints\": string[]}. Keep the summary to 2-4 sentences and provide 3-6 concise key points.",
+      content.slice(0, 50000),
+    ]);
+    responseText = response.response.text();
+  } catch {
+    return NextResponse.json({ error: "The AI service is temporarily unavailable. Please try again in a moment." }, { status: 502 });
+  }
 
   if (!responseText) {
     return NextResponse.json({ error: "The AI returned an empty response." }, { status: 502 });
